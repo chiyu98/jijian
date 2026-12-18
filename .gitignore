@@ -1,0 +1,20 @@
+# 依赖与构建产物
+node_modules/
+dist/
+release/
+
+# 签名密钥（只保存在本机，绝不入库）
+android/keystore/
+android/keystore.properties
+*.jks
+*.keystore
+
+# 测试截图与日志
+dev/ui-test/out/
+*.log
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
