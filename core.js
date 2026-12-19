@@ -21,6 +21,9 @@
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
   }
 
+  // 记忆由「零散记忆」和自动整理出的「完整记忆」组成：全部注入提示词，
+  // 体积靠定期合并整理控制；整理时保留重要的、丢掉琐碎的，记忆本身不设上限。
+
   function buildSystemPrompt(char, me, memories) {
     const card = char.card || {};
     const name = char.name || '角色';
@@ -109,7 +112,8 @@
 
   function buildMemoryMessages(char, memories, turns) {
     const name = char.name || '角色';
-    const existing = (memories || []).map(m => '- ' + m.text).join('\n') || '（无）';
+    const memList = (memories || []).filter(m => m && m.text);
+    const existing = memList.map(m => '- ' + m.text).join('\n') || '（无）';
     const convo = (turns || []).map(t => (t.role === 'user' ? '对方' : name) + '：' + t.content).join('\n');
     return [
       { role: 'system', content: '你是记忆整理助手，只负责从对话中提取值得长期记住的信息，不聊天、不解释。' },
@@ -121,6 +125,25 @@
           '- 每条一行，以「- 」开头，用第三人称简短陈述（不超过 30 字）；\n' +
           '- 最多 3 条；如果没有任何新东西，只输出：无\n\n' +
           '已有记忆：\n' + existing + '\n\n最新对话：\n' + convo
+      }
+    ];
+  }
+
+  function buildConsolidateMessages(summaries, raw) {
+    const oldLines = (summaries || []).filter(m => m && m.text).map(m => '- ' + m.text).join('\n') || '（无）';
+    const newLines = (raw || []).filter(m => m && m.text).map(m => '- [' + fmtDate(m.time) + '] ' + m.text).join('\n') || '（无）';
+    return [
+      { role: 'system', content: '你是记忆整理助手，只负责把零散的记忆合并成一份完整、精炼的长期记忆，不聊天、不解释。' },
+      {
+        role: 'user', content: '请把「已有的完整记忆」和「新记下的零散记忆」合并整理成一份完整的长期记忆。\n' +
+          '要求：\n' +
+          '- 重要的长期信息必须留下：对方的身份与称呼、性格、喜好与厌恶、习惯、重要的人和事、共同经历、约定与承诺、关系变化；\n' +
+          '- 不重要的要扔掉：一次性的、琐碎的、无关紧要的、已经过时的细节直接丢弃；\n' +
+          '- 把重复、相近或同一方面的条目合并成一条完整通顺的表述，不要拆得太碎，整理后的条数要明显少于输入；\n' +
+          '- 不得添加没有出现过的新信息，不要编造；\n' +
+          '- 每条一行，以「- 」开头，用「对方…」的第三人称陈述，每条不超过 40 字；\n' +
+          '- 只输出整理后的完整记忆清单，不要输出标题、解释或其他文字。\n\n' +
+          '已有的完整记忆：\n' + oldLines + '\n\n新记下的零散记忆：\n' + newLines
       }
     ];
   }
@@ -224,6 +247,7 @@
     buildOpeningMessages: buildOpeningMessages,
     buildProactiveMessages: buildProactiveMessages,
     buildMemoryMessages: buildMemoryMessages,
+    buildConsolidateMessages: buildConsolidateMessages,
     parseMemoryLines: parseMemoryLines,
     buildOrganizeMessages: buildOrganizeMessages,
     parseCardJson: parseCardJson,

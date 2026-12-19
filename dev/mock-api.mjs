@@ -63,6 +63,7 @@ function makeMockArt(w, h) {
   ]);
 }
 const MOCK_ART = makeMockArt(300, 420);
+const rateLimitHits = new Map();
 
 function lastUser(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -89,6 +90,9 @@ function decide(messages) {
       })
     };
   }
+  if (last.includes('合并整理成一份完整的长期记忆')) {
+    return { text: '- 对方叫阿澈，是一名大学生\n- 对方喜欢喝无糖乌龙茶\n- 对方常去旧书店看书' };
+  }
   if (sys.includes('记忆整理助手')) {
     return { text: '- 对方叫阿澈\n- 对方喜欢喝无糖乌龙茶' };
   }
@@ -108,6 +112,12 @@ http.createServer((req, res) => {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
   };
   if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+  if (req.method === 'GET' && (req.url || '').includes('/__reset')) {
+    rateLimitHits.clear();
+    res.writeHead(200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors));
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
   if (req.method === 'GET' && (req.url || '').includes('/models')) {
     res.writeHead(200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors));
     res.end(JSON.stringify({
@@ -155,6 +165,22 @@ http.createServer((req, res) => {
       return;
     }
     const messages = payload.messages || [];
+    // 模拟 429 限流：消息带 429:transient（前 2 次限流）/ 429:manual（前 4 次限流，需手动重试）/ 429:always
+    const m429 = lastUser(messages).trim().match(/^429:(transient|manual|always)/);
+    if (m429) {
+      const kind = m429[1];
+      const n = (rateLimitHits.get(kind) || 0) + 1;
+      rateLimitHits.set(kind, n);
+      const limit = kind === 'transient' ? 2 : kind === 'manual' ? 4 : Infinity;
+      if (n <= limit) {
+        res.writeHead(429, Object.assign({
+          'Content-Type': 'application/json; charset=utf-8',
+          'Retry-After': '0.1'
+        }, cors));
+        res.end(JSON.stringify({ error: { message: 'Rate limit reached: too many requests', type: 'requests' } }));
+        return;
+      }
+    }
     const { text } = decide(messages);
     if (payload.stream) {
       res.writeHead(200, Object.assign({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' }, cors));

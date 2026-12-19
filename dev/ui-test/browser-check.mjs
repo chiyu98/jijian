@@ -225,17 +225,19 @@ async function main() {
     return l.length === 3 && l[1].role === 'user' && l[2].role === 'assistant' && l[2].content.includes('我在听') && !document.getElementById('stream-bubble') && !document.querySelector('.bubble.typing');
   })()`, 12000);
   check('发送消息并收到流式回复', sentDone);
-  await sleep(200);
+  await sleep(350);
   check('聊天页渲染气泡与状态', await evaluate("document.body.innerText.includes('你好，我叫阿澈') && document.body.innerText.includes('我在听') && document.body.innerText.includes('认识第 1 天')"));
-  const memDone = await waitFor(`(${stateExpr}.memories['${cid1}'] || []).length === 2`, 8000);
-  check('自动沉淀 2 条记忆', memDone);
+  await sleep(500);
+  const memBuffered = await evaluate(`(() => { const st = ${stateExpr}; return { mems: (st.memories['${cid1}'] || []).length, memDone: st.characters[0].memDone }; })()`);
+  check('记忆批量整理：单轮聊天不立即调用记忆接口', memBuffered.mems === 0 && memBuffered.memDone === 0);
   await shot('09-chat-after-reply');
 
-  // 3. 记忆页
+  // 3. 记忆页（打开记忆页时补整理尚未整理的对话）
   step('step3 memories');
   await evaluate("document.querySelector('.chat-nav .nav-btn.pill').click(); true");
-  await sleep(280);
-  check('记忆页展示自动记忆', await evaluate("document.body.innerText.includes('对方叫阿澈') && document.body.innerText.includes('无糖乌龙茶')"));
+  const memDone = await waitFor(`(${stateExpr}.memories['${cid1}'] || []).length === 2 && document.body.innerText.includes('对方叫阿澈') && document.body.innerText.includes('无糖乌龙茶')`, 8000);
+  check('打开记忆页补整理：自动沉淀 2 条记忆并展示', memDone);
+  await sleep(200);
   await shot('10-memories');
   await evaluate("(() => { document.getElementById('mem-input').value = '对方答应周末来书店'; document.querySelector('.mem-add .btn').click(); return true; })()");
   await sleep(250);
@@ -245,7 +247,68 @@ async function main() {
   check('删除记忆并更新计数', await evaluate(`${stateExpr}.memories['${cid1}'].length === 2 && document.body.innerText.includes('共 2 条')`));
   await evaluate("document.querySelector('.mem-page .nav-btn.round').click(); true");
   await sleep(280);
+
+  // 3b. 429 限流：自动重试 + 重试用尽后手动重试
+  step('step3b 429 retry');
+  await fetch('http://127.0.0.1:8787/__reset');
+  await evaluate(`(() => { document.getElementById('chat-input').value = '429:transient 限流测试'; document.querySelector('.send-btn').click(); return true; })()`);
+  await sleep(160);
+  const retryHint = await evaluate("(() => { const b = document.getElementById('stream-bubble'); return b ? b.textContent : ''; })()");
+  check('429 限流时气泡提示自动重试', retryHint.includes('限流') && retryHint.includes('重试'));
+  const retryDone = await waitFor(`(() => { const l = ${stateExpr}.messages['${cid1}'] || []; const last = l[l.length - 1]; return l.length === 5 && last.role === 'assistant' && last.content.includes('我在听') && !document.getElementById('stream-bubble') && !document.querySelector('.bubble.typing'); })()`, 10000);
+  const retryState = await evaluate(`(() => { const l = ${stateExpr}.messages['${cid1}'] || []; return { sys: l.filter(m => m.role === 'sys').length, last: l[l.length - 1] }; })()`);
+  check('429 自动重试后成功回复（无失败提示）', retryDone && retryState.sys === 0 && retryState.last.role === 'assistant');
+  await shot('09b-429-auto-retry');
+  await sleep(200);
+
+  await evaluate(`(() => { document.getElementById('chat-input').value = '429:manual 失败后重试'; document.querySelector('.send-btn').click(); return true; })()`);
+  const failShown = await waitFor(`(() => { const l = ${stateExpr}.messages['${cid1}'] || []; const last = l[l.length - 1]; return last && last.role === 'sys' && last.retry === 'reply' && !!document.querySelector('.sys-retry') && !document.querySelector('.bubble.typing'); })()`, 12000);
+  const failTxt = await evaluate("(() => { const b = document.querySelector('.sys-retry'); return b ? b.parentElement.innerText : ''; })()");
+  check('429 自动重试用尽：提示限流并给出「重试回复」', failShown && failTxt.includes('429') && failTxt.includes('重试回复'));
+  await shot('09c-429-manual-retry');
+  await evaluate("document.querySelector('.sys-retry').click(); true");
+  const manualDone = await waitFor(`(() => { const l = ${stateExpr}.messages['${cid1}'] || []; const last = l[l.length - 1]; return last && last.role === 'assistant' && last.content.includes('我在听') && !document.querySelector('.sys-msg') && !document.querySelector('.bubble.typing'); })()`, 10000);
+  check('点「重试回复」无需重发消息即可收到回复', manualDone);
+  await sleep(200);
+
   await evaluate("document.querySelector('.chat-nav .nav-btn.round').click(); true");
+  await sleep(280);
+
+  // 3c. 零散记忆攒够 20 条 → 自动整理成「完整记忆」（留下重要的，扔掉琐碎的）
+  step('step3c consolidate');
+  await evaluate(`(() => {
+    const key = 'duimian.state.v1';
+    const st = JSON.parse(localStorage.getItem(key));
+    const cid = st.characters[0].id;
+    const now = Date.now();
+    st.memories[cid] = st.memories[cid] || [];
+    for (let i = 0; i < 20; i++) st.memories[cid].push({ text: '零散记忆' + i, time: now - (20 - i) * 60000, auto: true });
+    localStorage.setItem(key, JSON.stringify(st));
+    return st.memories[cid].length;
+  })()`);
+  await send('Page.reload');
+  await waitFor("document.readyState === 'complete'");
+  await sleep(500);
+  await evaluate("(() => { const s = document.getElementById('splash'); if (s) s.click(); return true; })()");
+  await waitFor("!document.getElementById('splash')", 3000);
+  await sleep(300);
+  await evaluate(`document.querySelector('.tab[data-tab="chats"]').click(); true`);
+  await sleep(280);
+  await evaluate("document.querySelector('.chat-item').click(); true");
+  await sleep(280);
+  await evaluate("document.querySelector('.chat-nav .nav-btn.pill').click(); true");
+  const consolidated = await waitFor(`(() => {
+    const mems = ${stateExpr}.memories['${cid1}'] || [];
+    const sums = mems.filter(m => m.summary);
+    const rawLeft = mems.filter(m => m.auto && !m.summary);
+    const manualLeft = mems.filter(m => !m.auto);
+    return sums.length === 3 && rawLeft.length === 0 && manualLeft.length === 1 && mems.length === 4 &&
+      document.body.innerText.includes('共 4 条') && document.querySelectorAll('.mem-tag').length === 3 &&
+      document.body.innerText.includes('对方常去旧书店') && !document.body.innerText.includes('零散记忆0');
+  })()`, 10000);
+  check('零散记忆满 20 条自动整理成 3 条完整记忆（零散清空、手动保留）', consolidated);
+  await shot('10b-memories-consolidated');
+  await evaluate("document.querySelector('.mem-page .nav-btn.round').click(); true");
   await sleep(280);
 
   // 4. AI 整理 + AI 生图 → 第二张牌

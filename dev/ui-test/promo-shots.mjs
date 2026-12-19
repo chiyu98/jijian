@@ -175,13 +175,14 @@ async function main() {
       { role: 'assistant', content: '……嗯。那你来的时候，记得带一瓶乌龙茶。', time: now - 20000 }
     ];
     st.memories[cid] = [
-      { text: '对方叫阿澈', time: now - 8 * 60000 },
-      { text: '对方喜欢喝无糖乌龙茶', time: now - 8 * 60000 },
-      { text: '对方愿意安静地陪着，不打扰画画', time: now - 1 * 60000 }
+      { text: '对方叫阿澈，是一名大学生', time: now - 8 * 60000, auto: true, summary: true },
+      { text: '对方喜欢喝无糖乌龙茶', time: now - 8 * 60000, auto: true, summary: true },
+      { text: '对方愿意安静地陪着，不打扰画画', time: now - 1 * 60000, auto: true, summary: true }
     ];
     st.me = { name: '阿澈', identity: '大学生', desc: '喜欢喝无糖乌龙茶' };
     st.characters[0].createdAt = now - 3 * 86400000;
     st.characters[0].lastActiveAt = now - 20000;
+    st.characters[0].memDone = 7;
     localStorage.setItem('duimian.state.v1', JSON.stringify(st));
     return true;
   })()`);

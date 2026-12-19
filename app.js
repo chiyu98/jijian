@@ -7,7 +7,7 @@
   const CARD_BACK = 'assets/card-back.jpg';
   const DEFAULT_CARDS = ['assets/card-front-1.jpg', 'assets/card-front-2.jpg', 'assets/card-front-3.jpg', 'assets/card-front-4.jpg'];
   // 版本号唯一来源：改这里后运行 node dev/build-web.mjs 会自动同步 build.gradle 与 package.json
-  const APP_VERSION = '0.1.0';
+  const APP_VERSION = '0.1.1';
   const UPDATE_REPO = 'chiyu98/jijian';
 
   /* ---------------- state ---------------- */
@@ -38,6 +38,9 @@
       if (typeof c.unread !== 'number') c.unread = 0;
       if (!c.createdAt) c.createdAt = Date.now() - (s.characters.length - i) * 1000;
       if (!c.lastActiveAt) c.lastActiveAt = 0;
+      if (typeof c.memDone !== 'number') {
+        c.memDone = (s.messages[c.id] || []).filter(m => m && (m.role === 'user' || m.role === 'assistant') && m.content).length;
+      }
     });
     return s;
   }
@@ -207,21 +210,57 @@
     try { const j = JSON.parse(t); m = (j.error && (j.error.message || j.error)) || j.message || ''; } catch (e) { m = t; }
     return String(m || res.statusText || '').slice(0, 200);
   }
-  async function fetchApi(payload) {
-    const a = state.api;
-    const res = await withTimeout(fetch(endpoint(a.baseUrl), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + a.key },
-      body: JSON.stringify(Object.assign({ model: a.model, temperature: Number(a.temperature) || 0.8 }, payload))
-    }), 60000, '请求超时，请检查网络或接口地址');
-    if (!res.ok) {
-      const m = await readErr(res);
-      throw new Error('接口返回 ' + res.status + (m ? '：' + m : ''));
-    }
-    return res;
+  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+  function parseRetryAfter(res) {
+    const h = res.headers && res.headers.get ? res.headers.get('Retry-After') : null;
+    if (!h) return 0;
+    const sec = parseFloat(h);
+    if (isFinite(sec)) return Math.max(0, sec * 1000);
+    const t = Date.parse(h);
+    return isNaN(t) ? 0 : Math.max(0, t - Date.now());
   }
-  async function completeChat(messages) {
-    const res = await fetchApi({ messages, stream: false });
+  function apiError(status, raw) {
+    const detail = String(raw || '').slice(0, 120);
+    let msg;
+    if (status === 429) msg = '请求太频繁，接口限流（429）';
+    else if (status === 401) msg = 'API Key 无效或未授权（401）';
+    else if (status === 403) msg = '没有访问权限（403）';
+    else if (status === 404) msg = '接口地址不存在（404），请检查 Base URL';
+    else if (status >= 500) msg = '接口服务暂时不可用（' + status + '）';
+    else msg = '接口返回 ' + status;
+    if (detail && status !== 429) msg += '：' + detail;
+    const err = new Error(msg);
+    err.status = status;
+    return err;
+  }
+  const RETRY_MAX_WAIT = 12000;
+  async function fetchApi(payload, opts) {
+    opts = opts || {};
+    const a = state.api;
+    const maxRetry = typeof opts.retry === 'number' ? opts.retry : 3;
+    let attempt = 0;
+    while (true) {
+      const res = await withTimeout(fetch(endpoint(a.baseUrl), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + a.key },
+        body: JSON.stringify(Object.assign({ model: a.model, temperature: Number(a.temperature) || 0.8 }, payload))
+      }), 60000, '请求超时，请检查网络或接口地址');
+      if (res.ok) return res;
+      const raw = await readErr(res);
+      const status = res.status;
+      if ((status === 429 || (status >= 500 && status < 600)) && attempt < maxRetry) {
+        attempt++;
+        const ra = parseRetryAfter(res);
+        const waitMs = ra > 0 ? Math.min(ra, RETRY_MAX_WAIT) : Math.min(1000 * Math.pow(2, attempt - 1) + Math.random() * 400, 8000);
+        if (opts.onRetry) { try { opts.onRetry({ attempt: attempt, status: status, waitMs: Math.round(waitMs) }); } catch (e) {} }
+        await sleep(waitMs);
+        continue;
+      }
+      throw apiError(status, raw);
+    }
+  }
+  async function completeChat(messages, opts) {
+    const res = await fetchApi({ messages, stream: false }, opts);
     const data = await withTimeout(res.json(), 60000, '读取响应超时');
     const text = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
     return String(text || '').trim();
@@ -240,8 +279,8 @@
     if (!data || !data.choices) throw new Error('返回格式不兼容');
     return true;
   }
-  async function streamChat(messages, onDelta) {
-    const res = await fetchApi({ messages, stream: true });
+  async function streamChat(messages, onDelta, opts) {
+    const res = await fetchApi({ messages, stream: true }, opts);
     if (!res.body || !res.body.getReader) {
       const data = await res.json();
       const text = (data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
@@ -740,7 +779,11 @@
         html += '<div class="time-divider">' + fmtFull(m.time) + '</div>';
         lastTime = m.time;
       }
-      if (m.role === 'sys') { html += '<div class="sys-msg">' + esc(m.content) + '</div>'; continue; }
+      if (m.role === 'sys') {
+        html += '<div class="sys-msg">' + esc(m.content) +
+          (m.retry ? '<button class="sys-retry" onclick="App.retryReply(\'' + c.id + '\')">' + (m.retry === 'opening' ? '重新开口' : '重试回复') + '</button>' : '') + '</div>';
+        continue;
+      }
       const isMe = m.role === 'user';
       html += '<div class="row ' + (isMe ? 'me' : 'char') + '">' +
         (isMe ? avatarHtml({ name: state.me.name || '我', color: 'linear-gradient(135deg,#a9b6ff,#86d7ff)', portrait: '' }, 38) : avatarHtml(c, 38)) +
@@ -795,7 +838,7 @@
 
   async function streamReply(cid, messages, extra) {
     const c = getChar(cid);
-    if (!c) return;
+    if (!c) return false;
     busyCharId = cid; streamingCharId = cid; streamingText = '';
     updateChatStatus();
     const bubble = appendStreamBubble(c);
@@ -804,15 +847,32 @@
         streamingText += piece;
         if (bubble) { bubble.classList.remove('typing'); bubble.textContent = streamingText; }
         scrollBottom();
+      }, {
+        onRetry: info => {
+          streamingText = '';
+          if (!bubble) return;
+          bubble.classList.add('typing');
+          bubble.textContent = (info.status === 429 ? '接口限流（429）' : '接口繁忙（' + info.status + '）') +
+            '，' + Math.max(1, Math.ceil(info.waitMs / 1000)) + ' 秒后自动重试…';
+        }
       });
       const text = full || streamingText || '……';
       (state.messages[cid] = state.messages[cid] || []).push(Object.assign({ role: 'assistant', content: text, time: Date.now() }, extra || {}));
       save();
+      return true;
     } catch (e) {
+      const partial = streamingText.trim();
+      if (partial) {
+        (state.messages[cid] = state.messages[cid] || []).push(Object.assign({ role: 'assistant', content: partial, time: Date.now() }, extra || {}));
+        save();
+        toast('回复中断，已保留已生成的内容');
+        return true;
+      }
       if (bubble && bubble.parentElement) bubble.parentElement.remove();
-      (state.messages[cid] = state.messages[cid] || []).push({ role: 'sys', content: '回复失败：' + (e.message || e), time: Date.now() });
+      (state.messages[cid] = state.messages[cid] || []).push({ role: 'sys', content: '回复失败：' + (e.message || e), time: Date.now(), retry: 'reply' });
       save();
-      toast('回复失败');
+      toast(e.status === 429 ? '接口限流，稍后可点「重试回复」' : '回复失败，可点「重试回复」');
+      return false;
     } finally {
       busyCharId = null; streamingCharId = null; streamingText = '';
       if (route.name === 'chat' && route.cid === cid) {
@@ -820,6 +880,21 @@
         updateChatStatus();
       }
     }
+  }
+
+  async function retryReply(cid) {
+    if (busyCharId) { toast('正在回复中，请稍候'); return; }
+    const c = getChar(cid);
+    if (!c) return;
+    const msgs = state.messages[cid] = state.messages[cid] || [];
+    while (msgs.length && msgs[msgs.length - 1].role === 'sys' && msgs[msgs.length - 1].retry) msgs.pop();
+    save();
+    if (route.name === 'chat' && route.cid === cid) refreshChat();
+    if (!ensureApi('还没有配置 AI，配置好对话接口后才能继续聊天。')) return;
+    if (!msgs.length) { await opening(); return; }
+    if (msgs[msgs.length - 1].role !== 'user') return;
+    const ok = await streamReply(cid, C.buildRequestMessages(c, state.me, state.memories[cid] || [], msgs));
+    if (ok) afterReplyMemory(cid);
   }
 
   async function send() {
@@ -838,8 +913,8 @@
     save();
     if (input) { input.value = ''; autoGrow(input); }
     refreshChat();
-    await streamReply(cid, C.buildRequestMessages(c, state.me, state.memories[cid] || [], msgs));
-    extractMemories(cid);
+    const ok = await streamReply(cid, C.buildRequestMessages(c, state.me, state.memories[cid] || [], msgs));
+    if (ok) afterReplyMemory(cid);
   }
 
   async function opening() {
@@ -863,15 +938,24 @@
         const b = document.getElementById('stream-bubble');
         if (b) { b.classList.remove('typing'); b.textContent = streamingText; }
         scrollBottom();
+      }, {
+        onRetry: info => {
+          streamingText = '';
+          const b = document.getElementById('stream-bubble');
+          if (!b) return;
+          b.classList.add('typing');
+          b.textContent = (info.status === 429 ? '接口限流（429）' : '接口繁忙（' + info.status + '）') +
+            '，' + Math.max(1, Math.ceil(info.waitMs / 1000)) + ' 秒后自动重试…';
+        }
       });
       const text = full || streamingText || '……';
       msgs.push({ role: 'assistant', content: text, time: Date.now() });
       c.lastActiveAt = Date.now();
       save();
     } catch (e) {
-      msgs.push({ role: 'sys', content: '开场失败：' + (e.message || e), time: Date.now() });
+      msgs.push({ role: 'sys', content: '开场失败：' + (e.message || e), time: Date.now(), retry: 'opening' });
       save();
-      toast('开场失败');
+      toast(e.status === 429 ? '接口限流，稍后可点「重新开口」' : '开场失败，可点「重新开口」');
     } finally {
       busyCharId = null; streamingCharId = null; streamingText = '';
       if (route.name === 'chat' && route.cid === cid) {
@@ -881,27 +965,126 @@
     }
   }
 
-  async function extractMemories(cid) {
+  /* ---------------- memory extraction & consolidation ---------------- */
+  // 零散记忆攒够 MEM_BATCH 条新消息才批量提取一次（离开聊天 / 打开记忆页 / 静置后补提取）；
+  // 零散记忆攒够 MEM_CONSOLIDATE_AT 条后自动整理成「完整记忆」：留下重要的、合并相近的、扔掉琐碎的。
+  // 记忆不设上限，靠整理合并控制体积，聊得再久也不会丢。
+
+  const MEM_BATCH = 4;
+  const MEM_MAX_TURNS = 12;
+  const MEM_CONSOLIDATE_AT = 20;
+  const MEM_IDLE_MS = 30000;
+  const MEM_RETRY_MS = 60000;
+  let memRunning = false;
+
+  function memEligible(msgs) {
+    return (msgs || []).filter(m => m && (m.role === 'user' || m.role === 'assistant') && m.content);
+  }
+  function pendingMemTurns(cid) {
     const c = getChar(cid);
-    if (!c || !apiReady()) return;
-    const msgs = state.messages[cid] || [];
-    const turns = msgs.filter(m => m.role === 'user' || m.role === 'assistant').slice(-6);
-    if (turns.length < 2) return;
-    const last = turns[turns.length - 1], prev = turns[turns.length - 2];
-    if (last.role !== 'assistant' || prev.role !== 'user') return;
-    const mems = state.memories[cid] = state.memories[cid] || [];
+    if (!c) return [];
+    const list = memEligible(state.messages[cid]);
+    const done = Math.min(typeof c.memDone === 'number' ? c.memDone : 0, list.length);
+    return list.slice(done);
+  }
+  function normMemText(s) {
+    return String(s || '').replace(/[\s，。,.、；;：:!！?？"'“”‘’（）()]/g, '').toLowerCase();
+  }
+  function canExtractMemories(cid) {
+    const pending = pendingMemTurns(cid);
+    return pending.length >= 2 && pending[pending.length - 1].role === 'assistant';
+  }
+  function needsConsolidate(cid) {
+    return (state.memories[cid] || []).filter(m => m && m.auto && !m.summary).length >= MEM_CONSOLIDATE_AT;
+  }
+  function hasMemoryWork(cid) {
+    return canExtractMemories(cid) || needsConsolidate(cid);
+  }
+  async function consolidateMemories(cid) {
+    const mems = state.memories[cid] || [];
+    const summaries = mems.filter(m => m && m.summary);
+    const raw = mems.filter(m => m && m.auto && !m.summary);
+    const manual = mems.filter(m => m && !m.auto);
+    const out = await completeChat(C.buildConsolidateMessages(summaries, raw), { retry: 0 });
+    const merged = [];
+    for (const text of C.parseMemoryLines(out)) {
+      const norm = normMemText(text);
+      if (!norm || merged.some(m => normMemText(m.text) === norm)) continue;
+      merged.push({ text, time: Date.now(), auto: true, summary: true });
+    }
+    if (!merged.length) throw new Error('记忆整理结果为空');
+    state.memories[cid] = manual.concat(merged);
+    const c = getChar(cid);
+    if (c) c.memConsolidateNextAt = 0;
+    save();
+    if (route.name === 'memories' && route.cid === cid) {
+      render();
+      toast('已把零散的记忆整理成 ' + merged.length + ' 条完整记忆');
+    }
+  }
+  async function runMemoryJob(cid) {
+    if (memRunning) return;
+    const c = getChar(cid);
+    if (!c || !apiReady() || streamingCharId === cid) return;
+    const now = Date.now();
+    const doExtract = now >= (c.memNextAt || 0) && canExtractMemories(cid);
+    const doConsolidate = now >= (c.memConsolidateNextAt || 0) && needsConsolidate(cid);
+    if (!doExtract && !doConsolidate) return;
+    memRunning = true;
     try {
-      const raw = await completeChat(C.buildMemoryMessages(c, mems, turns));
-      const items = C.parseMemoryLines(raw);
-      let added = 0;
-      for (const text of items) {
-        if (mems.some(m => m.text === text)) continue;
-        mems.push({ text, time: Date.now() });
-        added++;
-        if (added >= 3) break;
+      if (doExtract) {
+        try {
+          const all = memEligible(state.messages[cid]);
+          const done = Math.min(typeof c.memDone === 'number' ? c.memDone : 0, all.length);
+          const turns = all.slice(done).slice(-MEM_MAX_TURNS);
+          const mems = state.memories[cid] = state.memories[cid] || [];
+          const raw = await completeChat(C.buildMemoryMessages(c, mems, turns), { retry: 0 });
+          const items = C.parseMemoryLines(raw);
+          let added = 0;
+          for (const text of items) {
+            const norm = normMemText(text);
+            if (mems.some(m => m.text === text || normMemText(m.text) === norm)) continue;
+            mems.push({ text, time: Date.now(), auto: true });
+            added++;
+            if (added >= 3) break;
+          }
+          c.memDone = all.length;
+          c.memNextAt = 0;
+          save();
+          if (added && route.name === 'memories' && route.cid === cid) render();
+        } catch (e) {
+          c.memNextAt = Date.now() + MEM_RETRY_MS;
+        }
       }
-      if (added) save();
-    } catch (e) { /* 记忆提取失败不打断聊天 */ }
+      if (needsConsolidate(cid) && Date.now() >= (c.memConsolidateNextAt || 0)) {
+        try {
+          await consolidateMemories(cid);
+        } catch (e) {
+          c.memConsolidateNextAt = Date.now() + MEM_RETRY_MS;
+        }
+        save();
+      }
+    } finally {
+      memRunning = false;
+    }
+  }
+  function flushMemory(cid) {
+    if (hasMemoryWork(cid)) runMemoryJob(cid);
+  }
+  function afterReplyMemory(cid) {
+    if (pendingMemTurns(cid).length >= MEM_BATCH) runMemoryJob(cid);
+  }
+  function flushIdleMemories() {
+    const now = Date.now();
+    for (const c of state.characters) {
+      if (!hasMemoryWork(c.id)) continue;
+      if (now - lastTs(c.id) < MEM_IDLE_MS) continue;
+      runMemoryJob(c.id);
+      break;
+    }
+  }
+  function flushAllMemories() {
+    for (const c of state.characters) flushMemory(c.id);
   }
 
   /* ---------------- page: memories ---------------- */
@@ -921,7 +1104,7 @@
         (mems.length
           ? '<div class="mem-list">' + mems.map((m, i) =>
               '<div class="mem-item"><div class="mem-text">' + esc(m.text) + '</div>' +
-              '<div class="mem-meta"><span>' + C.fmtDate(m.time) + '</span><button onclick="App.delMemory(' + i + ')">删除</button></div></div>'
+              '<div class="mem-meta"><span>' + C.fmtDate(m.time) + (m.summary ? '<i class="mem-tag">完整记忆</i>' : '') + '</span><button onclick="App.delMemory(' + i + ')">删除</button></div></div>'
             ).join('') + '</div>'
           : '<div class="empty small"><div class="empty-t">还没有记忆</div><div class="empty-s">聊天时 TA 会自动记住关于你的事，你也可以手动添加。</div></div>') +
       '</div></div>';
@@ -1063,7 +1246,7 @@
     const msgs = state.messages[cid] = state.messages[cid] || [];
     const now = new Date();
     const situation = '现在是 ' + C.fmtDate(now.getTime()) + ' ' + pad(now.getHours()) + ':' + pad(now.getMinutes()) + '，距离你们上次聊天已经过去了一段时间';
-    const reply = await completeChat(C.buildProactiveMessages(c, state.me, state.memories[cid] || [], msgs, situation));
+    const reply = await completeChat(C.buildProactiveMessages(c, state.me, state.memories[cid] || [], msgs, situation), { retry: 0 });
     const text = String(reply || '').trim();
     if (!text) throw new Error('没有生成内容');
     msgs.push({ role: 'assistant', content: text, time: Date.now(), proactive: true });
@@ -1116,6 +1299,7 @@
   }
 
   function go(name) {
+    if (route.name === 'chat' && route.cid) flushMemory(route.cid);
     pickedId = null;
     editingId = null;
     route = { name: ['chats', 'table', 'me'].includes(name) ? name : 'table' };
@@ -1125,6 +1309,7 @@
     const c = getChar(cid);
     if (!c) return;
     if (!c.enabled && !force) { toast('这张牌还收着，先在牌桌把它翻回正面'); return; }
+    if (route.name === 'chat' && route.cid && route.cid !== cid) flushMemory(route.cid);
     c.unread = 0;
     save();
     route = { name: 'chat', cid };
@@ -1135,6 +1320,7 @@
     if (!getChar(cid)) return;
     route = { name: 'memories', cid };
     render();
+    flushMemory(cid);
   }
   function backToChat(cid) {
     route = { name: 'chat', cid };
@@ -1355,7 +1541,7 @@
       state.characters.push({
         id: uid(), name: f.name, card: f.card, portrait: edPortrait || '', style: edStyle,
         color: COLORS[idx % COLORS.length], enabled: true, proactive: f.proactive,
-        createdAt: Date.now(), lastActiveAt: 0, unread: 0
+        createdAt: Date.now(), lastActiveAt: 0, unread: 0, memDone: 0
       });
       toast('已存入叶子册');
     } else {
@@ -1728,9 +1914,13 @@
     initSplash();
     render();
     setInterval(checkProactive, 60000);
+    setInterval(flushIdleMemories, 15000);
     setTimeout(() => { checkProactive(); }, 3000);
     setTimeout(() => { checkUpdate(); }, 5200);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) checkProactive(); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) flushAllMemories();
+      else checkProactive();
+    });
   }
 
   window.App = {
@@ -1758,6 +1948,7 @@
     chatKey: chatKey,
     send: send,
     opening: opening,
+    retryReply: retryReply,
     addMemory: addMemory,
     delMemory: delMemory,
     saveMe: saveMe,

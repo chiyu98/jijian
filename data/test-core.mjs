@@ -113,5 +113,24 @@ const memories = [{ text: '对方叫阿澈', time: new Date('2026-12-18T10:00:00
   ok(p2.includes('角色') && p2.length > 30, '空角色也能生成提示词');
 }
 
+// 11. 记忆全量注入（不设上限）与「完整记忆」整理提示词
+{
+  const many = Array.from({ length: 120 }, (_, i) => ({ text: 'mem' + i, time: new Date('2026-12-18T10:00:00').getTime() }));
+  const s = C.buildSystemPrompt(char, me, many);
+  ok(s.includes('mem0') && s.includes('mem119') && !s.includes('只列出最近'), 'system prompt 全量注入记忆（无条数上限）');
+  const mm = C.buildMemoryMessages(char, many, [{ role: 'user', content: '你好' }, { role: 'assistant', content: '你好呀' }]);
+  ok(mm[1].content.includes('- mem0') && mm[1].content.includes('- mem119'), '提取提示词带上全部已有记忆');
+  const t = new Date('2026-12-18T10:00:00').getTime();
+  const summaries = [{ text: '对方叫阿澈', time: t, auto: true, summary: true }];
+  const raw = [{ text: '对方喜欢喝无糖乌龙茶', time: t, auto: true }, { text: '对方是大学生', time: t, auto: true }];
+  const cm = C.buildConsolidateMessages(summaries, raw);
+  ok(cm.length === 2 && cm[1].content.includes('对方叫阿澈') && cm[1].content.includes('2026-12-18') && cm[1].content.includes('对方喜欢喝无糖乌龙茶'), '整理提示词：已有完整记忆 + 带日期的新记忆');
+  ok(cm[1].content.includes('留下') && cm[1].content.includes('扔掉') && cm[1].content.includes('合并') && cm[1].content.includes('不要编造'), '整理提示词要求合并去重、留下重要、扔掉琐碎、不编造');
+  ok(cm[1].content.includes('以「- 」开头') && cm[1].content.includes('对方…'), '整理提示词约定输出格式');
+  const lines = C.parseMemoryLines('- 对方是一名大学生，喜欢喝无糖乌龙茶\n2. 对方常去旧书店');
+  ok(lines.length === 2 && lines[0].includes('无糖乌龙茶'), '整理结果可被记忆行解析');
+  ok(C.buildConsolidateMessages([], []).length === 2, '空输入也能生成整理提示词');
+}
+
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

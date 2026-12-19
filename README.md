@@ -24,7 +24,7 @@
 
 | 端 | 获取方式 |
 | --- | --- |
-| **安卓 APK** | [下载最新版 v0.1.0](https://github.com/chiyu98/jijian/releases/latest)（约 10.3 MB · Android 5.1+）<br>覆盖安装即可升级，角色、聊天、记忆与设置都会保留 |
+| **安卓 APK** | [下载最新版 v0.1.1](https://github.com/chiyu98/jijian/releases/latest)（约 10.3 MB · Android 5.1+）<br>覆盖安装即可升级，角色、聊天、记忆与设置都会保留 |
 | **电脑 / 手机网页版** | [https://chiyu98.github.io/jijian/](https://chiyu98.github.io/jijian/)<br>纯静态页面，免安装；手机浏览器可「添加到主屏幕」当作 App 使用 |
 
 > 首次进入后，点「我的」→ 右上角齿轮，填入你自己的 OpenAI 兼容接口（Base URL、API Key、模型名），就能开始聊天。
@@ -67,7 +67,8 @@
 - **AI 生成立绘**：配置生图模型后，为角色生成专属卡面立绘（`/images/generations`）。
 
 ### 长期记忆
-- 每轮聊天后，TA 会自动从对话里沉淀记忆（"对方叫阿澈""对方喜欢喝茉莉蜜茶"…），也可以手动添加、删除。
+- 聊天时 TA 会自动从对话里沉淀零散记忆（"对方叫阿澈""对方喜欢喝茉莉蜜茶"…），每聊几句批量提取一次，不会每轮都调用 AI；也可以手动添加、删除。
+- 零散记忆攒到 20 条会自动整理成「完整记忆」：留下重要的、合并相近的、扔掉琐碎的。记忆不设上限，聊得再久也记得住。
 - 记忆会随对话一起发送给模型，聊得越久，TA 越懂你。
 
 ### 主动联络
@@ -135,13 +136,13 @@ npm run android:apk       # 等价于 cd android && ./gradlew assembleRelease
 ## 测试
 
 ```bash
-node data/test-core.mjs                 # 核心逻辑单测：37 项
+node data/test-core.mjs                 # 核心逻辑单测：44 项
 # 先启动 dev/serve.mjs 与 dev/mock-api.mjs，然后：
-node dev/ui-test/browser-check.mjs      # 无头 Edge 端到端测试：65 项
+node dev/ui-test/browser-check.mjs      # 无头 Edge 端到端测试：70 项
 node dev/ui-test/promo-shots.mjs        # 重新生成 docs/ 宣传截图与横幅
 ```
 
-端到端测试覆盖：开场动画、创建角色、未配置 AI 时的引导、获取模型、流式聊天、自动记忆、AI 整理与 AI 立绘、卡牌翻面开关、主动消息、设置与温度提示、版本检查与更新弹窗、删除角色、会员占位界面、控制台无报错等完整流程。
+端到端测试覆盖：开场动画、创建角色、未配置 AI 时的引导、获取模型、流式聊天、429 限流自动重试与手动重试、记忆批量提取与满额整理成「完整记忆」、AI 整理与 AI 立绘、卡牌翻面开关、主动消息、设置与温度提示、版本检查与更新弹窗、删除角色、会员占位界面、控制台无报错等完整流程。
 
 ## 项目结构
 
@@ -152,13 +153,13 @@ jijian/
 ├─ app.js                      # 界面与交互：路由、流式聊天、牌桌、设置、版本更新
 ├─ assets/                     # 牌背、默认牌面、图标、雕花等素材
 ├─ manifest.webmanifest        # PWA 清单
-├─ data/test-core.mjs          # 核心逻辑单测（37 项）
+├─ data/test-core.mjs          # 核心逻辑单测（44 项）
 ├─ dev/
 │  ├─ serve.mjs                # 本地静态服务器 :8788
 │  ├─ mock-api.mjs             # 本地模拟 OpenAI 兼容接口与 Releases :8787
 │  ├─ build-web.mjs            # 同步 dist/ 并同步 gradle / package.json 版本号
 │  └─ ui-test/
-│     ├─ browser-check.mjs     # 无头 Edge 端到端测试（65 项）
+│     ├─ browser-check.mjs     # 无头 Edge 端到端测试（70 项）
 │     ├─ promo-shots.mjs       # 生成 docs/ 宣传截图与横幅
 │     └─ banner.html
 ├─ docs/                       # README 宣传图
